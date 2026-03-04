@@ -85,6 +85,18 @@ class ModelDiagnostics:
     bic: float
 
 
+@dataclass(frozen=True)
+class SigmaClippedFitResult:
+    """Final linear fit after iterative sigma clipping."""
+
+    fit: LinearFit
+    sigma: float
+    iterations: int
+    sigma_threshold: float
+    included_profiles: Sequence[FitProfile]
+    clipped_profiles: Sequence[FitProfile]
+
+
 def _parse_float(value: str) -> Optional[float]:
     raw = (value or "").strip()
     if not raw or raw.lower() == "nan":
@@ -327,6 +339,18 @@ def compute_model_diagnostics(
     )
 
 
+def _sample_standard_deviation(values: Sequence[float]) -> float:
+    """Return sample standard deviation for a sequence."""
+
+    n = len(values)
+    if n < 2:
+        return 0.0
+
+    avg = sum(values) / n
+    variance = sum((value - avg) ** 2 for value in values) / (n - 1)
+    return math.sqrt(variance)
+
+
 def linear_fit_accuracy_summary(profiles: Sequence[FitProfile]) -> Dict[str, float]:
     """Summarize scatter-linked accuracy metrics for delta_g(z) linear fit."""
 
@@ -360,6 +384,151 @@ def linear_fit_accuracy_summary(profiles: Sequence[FitProfile]) -> Dict[str, flo
         "within_pm_2rmse_fraction": within_2rmse,
         "nrmse_by_delta_g_range": nrmse_by_range,
     }
+
+
+def iterative_sigma_clipped_linear_fit(
+    profiles: Sequence[FitProfile],
+    sigma_threshold: float = 3.0,
+    max_iterations: int = 10,
+    min_points: int = 3,
+) -> SigmaClippedFitResult:
+    """Iteratively clip outliers in delta_g(z) and refit a linear relation."""
+
+    if len(profiles) < min_points:
+        raise ValueError(f"Need at least {min_points} profiles for sigma clipping.")
+    if sigma_threshold <= 0:
+        raise ValueError("sigma_threshold must be > 0.")
+    if max_iterations < 1:
+        raise ValueError("max_iterations must be >= 1.")
+    if min_points < 2:
+        raise ValueError("min_points must be >= 2.")
+
+    active_indices = list(range(len(profiles)))
+    iterations_run = 0
+
+    for iteration in range(1, max_iterations + 1):
+        iterations_run = iteration
+        active_profiles = [profiles[idx] for idx in active_indices]
+        fit = fit_delta_g_vs_redshift(active_profiles)
+        residuals = [profile.delta_g - fit.predict(profile.redshift) for profile in active_profiles]
+        sigma = _sample_standard_deviation(residuals)
+
+        if sigma == 0:
+            break
+
+        threshold = sigma_threshold * sigma
+        kept_indices = [
+            idx
+            for idx, residual in zip(active_indices, residuals)
+            if abs(residual) <= threshold
+        ]
+
+        if len(kept_indices) < min_points:
+            break
+        if len(kept_indices) == len(active_indices):
+            break
+
+        active_indices = kept_indices
+
+    included_profiles = tuple(profiles[idx] for idx in active_indices)
+    fit = fit_delta_g_vs_redshift(included_profiles)
+    final_residuals = [profile.delta_g - fit.predict(profile.redshift) for profile in included_profiles]
+    sigma = _sample_standard_deviation(final_residuals)
+
+    active_set = set(active_indices)
+    clipped_profiles = tuple(profile for idx, profile in enumerate(profiles) if idx not in active_set)
+
+    return SigmaClippedFitResult(
+        fit=fit,
+        sigma=sigma,
+        iterations=iterations_run,
+        sigma_threshold=sigma_threshold,
+        included_profiles=included_profiles,
+        clipped_profiles=clipped_profiles,
+    )
+
+
+def normal_distribution_accuracy_summary(
+    profiles: Sequence[FitProfile], fit: Optional[LinearFit] = None
+) -> Dict[str, float]:
+    """Summarize fit residuals using sigma under a normality assumption."""
+
+    if len(profiles) < 2:
+        raise ValueError("Need at least two profiles for fit summary.")
+
+    x_values = [profile.redshift for profile in profiles]
+    y_values = [profile.delta_g for profile in profiles]
+    if fit is None:
+        fit = fit_linear(x_values, y_values)
+
+    predictions = [fit.predict(x) for x in x_values]
+    residuals = [truth - pred for truth, pred in zip(y_values, predictions)]
+    diagnostics = compute_model_diagnostics(y_values, predictions, num_params=2)
+    sigma = _sample_standard_deviation(residuals)
+
+    if sigma > 0:
+        within_1sigma = sum(abs(residual) <= sigma for residual in residuals) / len(residuals)
+        within_2sigma = sum(abs(residual) <= 2.0 * sigma for residual in residuals) / len(residuals)
+    else:
+        within_1sigma = 1.0
+        within_2sigma = 1.0
+
+    return {
+        "slope": fit.slope,
+        "intercept": fit.intercept,
+        "r": fit.r,
+        "r_squared": diagnostics.r_squared,
+        "adjusted_r_squared": diagnostics.adjusted_r_squared,
+        "sigma": sigma,
+        "mae": diagnostics.mae,
+        "mean_residual": sum(residuals) / len(residuals),
+        "within_pm_1sigma_fraction": within_1sigma,
+        "within_pm_2sigma_fraction": within_2sigma,
+        "expected_pm_1sigma_fraction": 0.6827,
+        "expected_pm_2sigma_fraction": 0.9545,
+    }
+
+
+def sources_outside_sigma_range(
+    profiles: Sequence[FitProfile],
+    fit: LinearFit,
+    sigma: float,
+    sigma_multiplier: float = 1.0,
+) -> List[Dict[str, float | str]]:
+    """Return sources with residuals outside ±(sigma_multiplier * sigma)."""
+
+    if sigma < 0:
+        raise ValueError("sigma must be >= 0.")
+    if sigma_multiplier <= 0:
+        raise ValueError("sigma_multiplier must be > 0.")
+
+    threshold = sigma_multiplier * sigma
+    rows: List[Dict[str, float | str]] = []
+
+    for profile in profiles:
+        predicted_delta = fit.predict(profile.redshift)
+        residual = profile.delta_g - predicted_delta
+        if abs(residual) <= threshold:
+            continue
+
+        if sigma > 0:
+            sigma_units = residual / sigma
+        else:
+            sigma_units = math.copysign(float("inf"), residual)
+
+        rows.append(
+            {
+                "name": profile.name,
+                "z_source": profile.redshift,
+                "delta_g": profile.delta_g,
+                "predicted_delta_g": predicted_delta,
+                "residual": residual,
+                "sigma_units": sigma_units,
+            }
+        )
+
+    rows.sort(key=lambda row: abs(float(row["residual"])), reverse=True)
+    return rows
 
 
 def build_fit_profile(
